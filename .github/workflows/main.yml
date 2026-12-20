@@ -1,1 +1,406 @@
-https://github.com/mamta9528827620-cmd/Stem-apps.git
+name: Build STEM APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Write project files
+        run: |
+          cat > .gitignore <<'EOF_STEM_X'
+          build/
+          .gradle/
+          local.properties
+          *.jks
+          .env
+          EOF_STEM_X
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_STEM_X'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.harshit.stem"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.harshit.stem"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_STEM_X
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_STEM_X'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.CALL_PHONE"/>
+              <uses-permission android:name="android.permission.SEND_SMS"/>
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              </queries>
+              <application android:label="STEM" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".StemService" android:exported="false"
+                      android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF_STEM_X
+          mkdir -p app/src/main/java/com/harshit/stem
+          cat > app/src/main/java/com/harshit/stem/Brain.kt <<'EOF_STEM_X'
+          package com.harshit.stem
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object Brain {
+              private const val ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
+              private const val MODEL = "meta/llama-3.1-8b-instruct"
+
+              val SYS = """Tum STEM ho, Boss (Harshit) ka personal AI. Calm, intelligent, dry humour, Hinglish me bolo, chhote jawab (1-2 line).
+          Jo nahi pata wo banao mat. Boss se zarurat par respectfully disagree karo. Khud ko insaan mat bolo.
+          Hamesha sirf JSON do: {"say":"...", "action":null} ya {"say":"...", "action":{"name":"...","args":{...}}}
+          Actions: torch{on:bool}, volume{level:0-15}, alarm{hour,minute}, timer{seconds}, open_app{name}, call{to}, sms{to,text}.
+          Action tabhi do jab Boss ne clearly kaha ho. Memory:
+          """
+
+              fun ask(key: String, sys: String, hist: List<Pair<String, String>>, user: String): JSONObject {
+                  val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", sys))
+                  for ((r, c) in hist.takeLast(10)) msgs.put(JSONObject().put("role", r).put("content", c))
+                  msgs.put(JSONObject().put("role", "user").put("content", user))
+                  val body = JSONObject().put("model", MODEL).put("messages", msgs)
+                      .put("max_tokens", 300).put("temperature", 0.6)
+                  val c = URL(ENDPOINT).openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 15000; c.readTimeout = 25000
+                  c.setRequestProperty("Authorization", "Bearer $key")
+                  c.setRequestProperty("Content-Type", "application/json")
+                  c.doOutput = true
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  if (c.responseCode != 200) throw Exception("API ${c.responseCode}")
+                  val text = JSONObject(c.inputStream.bufferedReader().readText())
+                      .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+                  return try {
+                      JSONObject(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1))
+                  } catch (e: Exception) {
+                      JSONObject().put("say", text).put("action", JSONObject.NULL)
+                  }
+              }
+          }
+          EOF_STEM_X
+          mkdir -p app/src/main/java/com/harshit/stem
+          cat > app/src/main/java/com/harshit/stem/MainActivity.kt <<'EOF_STEM_X'
+          package com.harshit.stem
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var keyBox: EditText
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val p = getSharedPreferences("stem", MODE_PRIVATE)
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 96, 48, 48) }
+                  col.addView(TextView(this).apply { text = "STEM\nAssist. Protect. Respect."; textSize = 22f })
+                  keyBox = EditText(this).apply {
+                      hint = "NVIDIA API key"
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      setText(p.getString("key", ""))
+                  }
+                  col.addView(keyBox)
+                  col.addView(Button(this).apply {
+                      text = "START STEM"
+                      setOnClickListener {
+                          p.edit().putString("key", keyBox.text.toString().trim()).apply()
+                          requestPermissions(arrayOf(
+                              Manifest.permission.RECORD_AUDIO, Manifest.permission.CALL_PHONE,
+                              Manifest.permission.SEND_SMS, Manifest.permission.READ_CONTACTS,
+                              Manifest.permission.POST_NOTIFICATIONS), 1)
+                      }
+                  })
+                  col.addView(Button(this).apply {
+                      text = "STOP STEM"
+                      setOnClickListener { stopService(Intent(this@MainActivity, StemService::class.java)) }
+                  })
+                  setContentView(col)
+              }
+
+              override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+                  super.onRequestPermissionsResult(code, perms, res)
+                  startForegroundService(Intent(this, StemService::class.java))
+              }
+          }
+          EOF_STEM_X
+          mkdir -p app/src/main/java/com/harshit/stem
+          cat > app/src/main/java/com/harshit/stem/Memory.kt <<'EOF_STEM_X'
+          package com.harshit.stem
+
+          import android.content.Context
+          import org.json.JSONArray
+          import java.io.File
+
+          class Memory(ctx: Context) {
+              private val f = File(ctx.filesDir, "memory.json")
+              private fun load(): MutableList<String> {
+                  val out = mutableListOf<String>()
+                  try { val a = JSONArray(f.readText()); for (i in 0 until a.length()) out.add(a.getString(i)) }
+                  catch (e: Exception) { out.add("Owner ka naam Harshit Chaudhary hai. Use 'Boss' bolna.") }
+                  return out
+              }
+              private fun save(l: List<String>) { f.writeText(JSONArray(l).toString()) }
+              fun all(): List<String> = load()
+              fun add(s: String) { val l = load(); l.add(s); save(l) }
+              fun forget(k: String): Int { val l = load(); val keep = l.filter { !it.lowercase().contains(k.lowercase()) }; save(keep); return l.size - keep.size }
+              fun clear() = save(emptyList())
+          }
+          EOF_STEM_X
+          mkdir -p app/src/main/java/com/harshit/stem
+          cat > app/src/main/java/com/harshit/stem/StemService.kt <<'EOF_STEM_X'
+          package com.harshit.stem
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.telecom.TelecomManager
+          import android.telephony.SmsManager
+          import org.json.JSONObject
+          import java.util.Locale
+
+          class StemService : Service(), TextToSpeech.OnInitListener {
+              private val main = Handler(Looper.getMainLooper())
+              private lateinit var tts: TextToSpeech
+              private lateinit var mem: Memory
+              private var rec: SpeechRecognizer? = null
+              private var active = false
+              private var running = true
+              private var speaking = false
+              private var pending: (() -> String)? = null
+              private val hist = mutableListOf<Pair<String, String>>()
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("stem", "STEM", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "stem").setContentTitle("STEM active")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, n)
+                  mem = Memory(this)
+                  tts = TextToSpeech(this, this)
+              }
+
+              override fun onInit(status: Int) {
+                  tts.language = Locale("en", "IN")
+                  tts.setPitch(0.8f); tts.setSpeechRate(0.9f)
+                  tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(id: String?) {}
+                      override fun onDone(id: String?) { main.post { speaking = false; listen() } }
+                      @Deprecated("x") override fun onError(id: String?) { main.post { speaking = false; listen() } }
+                  })
+                  speak("STEM online.")
+              }
+
+              private fun speak(t: String) {
+                  speaking = true
+                  rec?.cancel()
+                  tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
+              }
+
+              private fun listen() {
+                  if (!running || speaking) return
+                  rec?.destroy()
+                  rec = SpeechRecognizer.createSpeechRecognizer(this)
+                  rec?.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(p: Bundle?) {}
+                      override fun onEvent(t: Int, p: Bundle?) {}
+                      override fun onError(e: Int) { main.postDelayed({ listen() }, 700) }
+                      override fun onResults(r: Bundle?) {
+                          val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (t.isNullOrBlank()) listen() else handle(t)
+                      }
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                  rec?.startListening(i)
+              }
+
+              private fun handle(t: String) {
+                  val l = t.lowercase()
+                  if (!active) {
+                      if (l.contains("stem")) { active = true; speak("Yes, Boss?") } else listen()
+                      return
+                  }
+                  val p = pending
+                  if (p != null) {
+                      pending = null
+                      if (listOf("haan", "han", "yes", "kar do", "ok").any { l.contains(it) }) speak(p()) else speak("Cancel kar diya.")
+                      return
+                  }
+                  if (listOf("bas", "stop", "sleep").any { l == it || l.contains("$it stem") }) { active = false; speak("Theek hai, Boss."); return }
+                  if (l.contains("band ho jao")) { speak("Band ho raha hu."); main.postDelayed({ running = false; stopSelf() }, 2500); return }
+                  if (l.startsWith("yaad rakh")) { mem.add(t.substring(9).trim()); speak("Yaad rakh liya, Boss."); return }
+                  if (l.contains("memory dikhao") || l.contains("mere baare me kya yaad")) { speak(mem.all().joinToString("; ")); return }
+                  if (l.contains("memory delete")) { pending = { mem.clear(); "Memory saaf." }; speak("Poori memory delete karu? Haan ya nahi?"); return }
+                  if (l.startsWith("bhool ja")) { val n = mem.forget(t.substring(8).trim()); speak("$n cheez bhool gaya."); return }
+                  Thread {
+                      try {
+                          val key = getSharedPreferences("stem", MODE_PRIVATE).getString("key", "") ?: ""
+                          val sys = Brain.SYS + mem.all().joinToString("\n") { "- $it" }
+                          val d = Brain.ask(key, sys, hist, t)
+                          val say = d.optString("say", "")
+                          hist.add("user" to t); hist.add("assistant" to say)
+                          main.post { runAction(say, d.optJSONObject("action")) }
+                      } catch (e: Exception) {
+                          main.post { speak("Boss, error aaya: " + (e.message ?: "unknown").take(60)) }
+                      }
+                  }.start()
+              }
+
+              private fun runAction(say: String, a: JSONObject?) {
+                  if (a == null) { speak(say); return }
+                  val g = a.optJSONObject("args") ?: JSONObject()
+                  when (a.optString("name")) {
+                      "call", "sms" -> {
+                          val n = number(g.optString("to"))
+                          if (n == null) { speak("Number nahi mila, Boss."); return }
+                          val isCall = a.optString("name") == "call"
+                          pending = { if (isCall) call(n) else sms(n, g.optString("text")) }
+                          speak("Boss, ${a.optString("name")} karu ${g.optString("to")} ko? Haan ya nahi?")
+                      }
+                      else -> speak(say + " " + exec(a.optString("name"), g).let { if (it == "ok") "" else it })
+                  }
+              }
+
+              private fun exec(n: String, g: JSONObject): String = try {
+                  when (n) {
+                      "torch" -> { val cm = getSystemService(CameraManager::class.java); cm.setTorchMode(cm.cameraIdList[0], g.optBoolean("on", true)); "ok" }
+                      "volume" -> { val am = getSystemService(AudioManager::class.java)
+                          val v = g.optInt("level", 5).coerceIn(0, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0); "ok" }
+                      "alarm" -> { startActivity(Intent(AlarmClock.ACTION_SET_ALARM)
+                          .putExtra(AlarmClock.EXTRA_HOUR, g.getInt("hour")).putExtra(AlarmClock.EXTRA_MINUTES, g.getInt("minute"))
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); "ok" }
+                      "timer" -> { startActivity(Intent(AlarmClock.ACTION_SET_TIMER)
+                          .putExtra(AlarmClock.EXTRA_LENGTH, g.getInt("seconds"))
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); "ok" }
+                      "open_app" -> openApp(g.optString("name"))
+                      else -> "Ye action abhi mujhe nahi aata."
+                  }
+              } catch (e: Exception) { "Fail hua: " + (e.message ?: "").take(50) }
+
+              private fun openApp(name: String): String {
+                  val pm = packageManager
+                  val app = pm.getInstalledApplications(0).firstOrNull { pm.getApplicationLabel(it).toString().lowercase().contains(name.lowercase()) }
+                  val i = app?.let { pm.getLaunchIntentForPackage(it.packageName) } ?: return "App nahi mila."
+                  startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return "ok"
+              }
+
+              private fun number(x: String): String? {
+                  if (Regex("[+\\d ]{6,}").matches(x)) return x
+                  contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                      arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                      ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?", arrayOf("%$x%"), null)?.use {
+                      if (it.moveToFirst()) return it.getString(0)
+                  }
+                  return null
+              }
+
+              private fun call(n: String): String = try {
+                  getSystemService(TelecomManager::class.java).placeCall(Uri.fromParts("tel", n, null), Bundle()); "Call laga raha hu."
+              } catch (e: Exception) { "Call fail hua." }
+
+              private fun sms(n: String, t: String): String = try {
+                  val m = if (Build.VERSION.SDK_INT >= 31) getSystemService(SmsManager::class.java) else @Suppress("DEPRECATION") SmsManager.getDefault()
+                  m.sendTextMessage(n, null, t, null, null); "SMS bhej diya."
+              } catch (e: Exception) { "SMS fail hua." }
+
+              override fun onDestroy() { running = false; rec?.destroy(); tts.shutdown(); super.onDestroy() }
+          }
+          EOF_STEM_X
+          cat > build.gradle.kts <<'EOF_STEM_X'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_STEM_X
+          cat > gradle.properties <<'EOF_STEM_X'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF_STEM_X
+          cat > settings.gradle.kts <<'EOF_STEM_X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "STEM"
+          include(":app")
+          EOF_STEM_X
+      - run: gradle assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stem-apk
+          path: app/build/outputs/apk/debug/*.apk
